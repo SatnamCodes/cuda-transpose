@@ -1,0 +1,4 @@
+build/
+*.o
+*.ncu-rep
+*.nsys-rep
