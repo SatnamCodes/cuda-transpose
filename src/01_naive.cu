@@ -83,9 +83,6 @@ int main() {
 
     run("memcpy", false, [&] { CHECK_CUDA(cudaMemcpyAsync(d_out, d_in, bytes, cudaMemcpyDeviceToDevice)); },
         h_in, h_out, d_out, M, N, bytes);
-    run("naive", true, [&] { transpose_tiled<<<grid, block>>>(d_in, d_out, M, N); },
-        h_in, h_out, d_out, M, N, bytes);
-
     run("tiled", true, [&] { transpose_tiled<<<grid, block>>>(d_in, d_out, M, N); },
     h_in, h_out, d_out, M, N, bytes);
 
