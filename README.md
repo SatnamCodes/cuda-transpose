@@ -1,19 +1,21 @@
 # cuda-transpose
 
-Out-of-place matrix transpose in CUDA, optimised step by step toward the
-device-to-device copy bandwidth of an NVIDIA RTX 4060 Laptop GPU (Ada, sm_89).
+Out-of-place matrix transpose in CUDA, optimised step by step toward the DRAM
+bandwidth limit of an NVIDIA RTX 4060 Laptop GPU (Ada, sm_89), and compared
+with cuBLAS and PyTorch.
 
 ## Abstract
 
 Matrix transpose does no arithmetic. Its speed depends only on how well it
 uses the memory system, which makes it a clean case study in GPU memory access
-patterns. We measure three kernels against `cudaMemcpy` (device-to-device),
-which moves the same number of bytes with perfectly sequential access and
-serves as a practical upper bound. A naive kernel reaches 45% of that bound.
-Staging each tile through shared memory raises this to 78%, and removing
-shared-memory bank conflicts by padding the tile raises it to 94% at 4096²
-(88% at 8192²). For reference, cuBLAS `geam` reaches memcpy speed and
-PyTorch's strided copy reaches 53%.
+patterns. We develop four kernels and measure them against the theoretical
+DRAM peak (256 GB/s) and against `cudaMemcpy`, which moves the same bytes with
+perfectly sequential access. At 4096², a naive kernel reaches 37% of peak.
+Staging tiles through shared memory raises this to 64%. Removing shared-memory
+bank conflicts by padding raises it to 82%. Having each thread move four
+elements raises it to 92%, which matches both `cudaMemcpy` and cuBLAS. At that
+point the kernel is limited by DRAM, and no further optimisation of the kernel
+can make it meaningfully faster.
 
 ## 1. Problem
 
@@ -26,29 +28,40 @@ bandwidth**
 BW = 2 · M · N · sizeof(T) / t
 ```
 
-and compare it with the bandwidth of a `cudaMemcpy` of the same size. A copy
-has the same traffic as a transpose but with no reordering, so it is the
-practical ceiling for this hardware. It sits below the theoretical DRAM peak.
+and compare it with two ceilings:
+
+- **Theoretical DRAM peak: 256 GB/s.** The 4060 Laptop has a 128-bit GDDR6
+  bus at 16 Gbps per pin: 128 / 8 × 16 = 256 GB/s.
+- **`cudaMemcpy` device-to-device.** This has the same traffic as a transpose,
+  with no reordering. It is the practically achievable ceiling, about 228 GB/s
+  (89% of peak), because DRAM refresh, read/write bus turnaround and
+  row-switching overheads prevent any real access stream from reaching the
+  theoretical peak.
 
 ## 2. Kernels
 
-All kernels use 32×32 thread blocks, with one thread per element.
+**00 Naive** ([src/00_naive.cu](src/00_naive.cu)). 32×32 threads, one element
+each. Each thread reads `A[y][x]` and writes `B[x][y]`. Within a warp, `x`
+varies, so the 32 reads fall in consecutive addresses (coalesced). The 32
+writes, however, are `M` floats apart, so they touch 32 different memory
+segments. Write efficiency collapses, and the run-to-run variance is high.
 
-**00 Naive** ([src/00_copy.cu](src/00_copy.cu)). Each thread reads `A[y][x]`
-and writes `B[x][y]`. Within a warp, `x` varies, so the 32 reads fall in
-consecutive addresses (coalesced). The 32 writes, however, are `M` floats
-apart, so they touch 32 different memory segments. Write efficiency collapses,
-and the run-to-run variance is high.
-
-**01 Tiled** ([src/01_naive.cu](src/01_naive.cu)). The block loads a 32×32 tile
+**01 Tiled** ([src/01_tiled.cu](src/01_tiled.cu)). The block loads a 32×32 tile
 into shared memory with coalesced row reads. After `__syncthreads()`, it reads
 the tile by column and writes it out as coalesced rows of `B`. Global memory
 traffic is now fully coalesced in both directions. The transpose has moved into
-shared memory, where it causes a new problem (§3).
+shared memory, where it causes bank conflicts (§3).
 
 **02 Padded** ([src/02_padded.cu](src/02_padded.cu)). Identical to 01, except
 that the tile is declared `float tile[32][33]`. The extra column changes the
 row stride from 32 to 33 words and removes the bank conflicts.
+
+**04 Coarsened** ([src/04_coarsened.cu](src/04_coarsened.cu)). The same padded
+tile, but 32×8 threads per block, with each thread moving 4 elements (rows `ty`,
+`ty+8`, `ty+16`, `ty+24`). Each thread issues four independent loads before it
+needs any result, so more memory requests are in flight per thread. The fixed
+cost per thread (index arithmetic, bounds checks, `__syncthreads`) is spread
+over four elements.
 
 **03 cuBLAS** ([src/03_cublas.cu](src/03_cublas.cu)). `cublasSgeam` with
 `α = 1, β = 0, op(A) = Aᵀ`. A row-major M×N matrix is the column-major N×M
@@ -62,105 +75,151 @@ with the same protocol.
 
 Shared memory on sm_89 has 32 banks, each 4 bytes wide. Word `i` lives in bank
 `i mod 32`. When several threads of a warp access different words in the same
-bank, the accesses are serialised. In both shared-memory kernels, a warp has
+bank, the accesses are serialised. In the tiled kernels, a warp has
 consecutive `tx = threadIdx.x` and a fixed `ty = threadIdx.y`.
 
-| Access          | `tile[32][32]`                        | `tile[32][33]`                     |
-|-----------------|---------------------------------------|------------------------------------|
-| write `[ty][tx]`| bank `(32ty + tx) mod 32 = tx`: none  | bank `(33ty + tx) mod 32`: none    |
-| read  `[tx][ty]`| bank `(32tx + ty) mod 32 = ty`: **32-way** | bank `(tx + ty) mod 32`: none |
+| Access           | `tile[32][32]`                             | `tile[32][33]`                  |
+|------------------|--------------------------------------------|---------------------------------|
+| write `[ty][tx]` | bank `(32ty + tx) mod 32 = tx`: none       | bank `(33ty + tx) mod 32`: none |
+| read  `[tx][ty]` | bank `(32tx + ty) mod 32 = ty`: **32-way** | bank `(tx + ty) mod 32`: none   |
 
 Without padding, every thread's column read lands in the same bank, so each
 read instruction is replayed 32 times. With a stride of 33, which is coprime
 to 32, the 32 reads map to 32 distinct banks. The padding costs 32 words
 (3%) of extra shared memory per block.
 
-The counters can be checked with Nsight Compute (this needs access to the GPU
-performance counters, e.g. via `sudo`):
+**Measured counters (Nsight Compute, 4096²).** Reading the GPU performance
+counters requires admin rights on this machine, so run:
 
 ```
-ncu --metrics l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum build/01_naive
-ncu --metrics l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum build/02_padded
+sudo bench/ncu_bank_conflicts.sh      # writes results/ncu_bank_conflicts.txt
 ```
+
+| Kernel     | shared ld bank conflicts | shared st bank conflicts | DRAM % of peak |
+|------------|-------------------------:|-------------------------:|---------------:|
+| tiled      | _TODO_                   | _TODO_                   | _TODO_         |
+| padded     | _TODO_                   | _TODO_                   | _TODO_         |
+| coarsened  | _TODO_                   | _TODO_                   | _TODO_         |
+
+Expected values: the tiled kernel loads 4096² floats from shared memory, one
+warp instruction per 32 floats. That is 524,288 load instructions, each with
+31 extra bank conflicts, so about 16.3 M conflicts. The padded and coarsened
+kernels should show approximately 0.
 
 ## 4. Results
 
-Square fp32 matrices from 256² to 8192². Median of 3 process runs, each
+Square fp32 matrices from 256² to 8192². Median of 5 process runs, each
 reporting the median of 100 timed launches. Effective bandwidth in GB/s:
 
-| Kernel   |   256 |   512 |  1024 |  2048 |  4096 |  8192 |
-|----------|------:|------:|------:|------:|------:|------:|
-| memcpy   | 128.0 | 407.1 | 804.1 | 620.5 | 227.6 | 227.2 |
-| naive    |  51.2 |  70.6 |  77.3 |  79.5 | 101.9 | 102.9 |
-| tiled    |  85.3 | 157.5 | 182.0 | 192.8 | 176.2 | 165.7 |
-| padded   | 109.2 | 256.0 | 341.3 | 376.6 | 214.9 | 199.0 |
-| cuBLAS   | 126.0 | 341.3 | 633.2 | 682.7 | 234.1 | 231.5 |
-| PyTorch  |  38.8 | 128.0 | 146.6 | 163.7 | 121.4 | 120.9 |
+| Kernel    |   256 |   512 |  1024 |  2048 |  4096 |  8192 |
+|-----------|------:|------:|------:|------:|------:|------:|
+| memcpy    | 128.0 | 409.6 | 764.3 | 565.9 | 227.6 | 198.6 |
+| naive     |  51.2 |  70.6 |  77.3 |  79.4 |  93.5 |  88.1 |
+| tiled     |  85.3 | 153.8 | 182.0 | 192.8 | 163.4 | 154.0 |
+| padded    | 126.0 | 254.0 | 341.3 | 376.6 | 209.0 | 189.0 |
+| coarsened | 159.1 | 409.6 | 749.0 | 543.3 | 235.3 | 207.4 |
+| cuBLAS    | 121.4 | 341.3 | 630.2 | 608.9 | 234.1 | 202.9 |
+| PyTorch   |  39.2 | 128.0 | 146.5 | 163.7 | 120.7 | 115.7 |
 
 ![Bandwidth vs matrix size](results/sweep.png)
 
 **Two regimes.** The RTX 4060 Laptop has a 32 MiB L2 cache. Up to N = 2048,
 the input and output together (2·N²·4 bytes ≤ 32 MiB) fit in L2. Across
 repeated launches, the data is then served from cache, and bandwidth exceeds
-the DRAM limit (shaded region). From N = 4096 onward, the kernels are bound by
-DRAM, and memcpy settles at ~227 GB/s. Only this regime reflects steady-state
-transpose performance on large data.
+the DRAM peak (shaded region). From N = 4096 onward, the kernels are bound by
+DRAM. Only this regime reflects steady-state transpose performance on large
+data.
 
 **Bank conflicts dominate in cache.** Inside L2, the padded kernel is about
 twice as fast as the tiled kernel (377 vs 193 GB/s at 2048). Once global
 memory is no longer the bottleneck, the 32-way shared-memory conflict (§3) is
-the main cost. In DRAM the gap narrows to 199 vs 166 GB/s at 8192, but it is
-still significant.
+the main cost.
 
-![Bandwidth at 8192](results/bandwidth.png)
+**Coarsening reaches the limit.** In L2, the coarsened kernel tracks memcpy
+(749 vs 764 GB/s at 1024). In DRAM, it matches memcpy and cuBLAS at 4096
+(235 GB/s, 92% of peak).
 
-**Library baselines (DRAM-bound, 8192²).**
+![Bandwidth at 4096](results/bandwidth.png)
 
-| Kernel  | GB/s  | % of memcpy |
-|---------|------:|------------:|
-| cuBLAS `cublasSgeam` | 231.5 | 102 |
-| padded (ours)        | 199.0 |  88 |
-| tiled (ours)         | 165.7 |  73 |
-| PyTorch `out.copy_(x.t())` | 120.9 | 53 |
-| naive (ours)         | 102.9 |  45 |
+**DRAM-bound comparison at 4096²** (bar labels in the figure are % of the
+256 GB/s peak):
 
-cuBLAS matches memcpy. Its margin comes from processing several elements per
-thread and from wider memory transactions (§7). PyTorch's strided `copy_`
-goes through the generic TensorIterator copy path instead of a tiled
-transpose kernel, which puts it between our naive and tiled kernels.
-The naive kernel varies widely between runs (75–104 GB/s at 4096), because
-its scattered writes make it sensitive to DRAM page and cache state.
+| Kernel                      | GB/s  | % of peak | % of memcpy |
+|-----------------------------|------:|----------:|------------:|
+| coarsened (ours)            | 235.3 | 92        | 103         |
+| cuBLAS `cublasSgeam`        | 234.1 | 91        | 103         |
+| memcpy                      | 227.6 | 89        | 100         |
+| padded (ours)               | 209.0 | 82        |  92         |
+| tiled (ours)                | 163.4 | 64        |  72         |
+| PyTorch `out.copy_(x.t())`  | 120.7 | 47        |  53         |
+| naive (ours)                |  93.5 | 37        |  41         |
 
-## 5. Methodology
+PyTorch's strided `copy_` goes through its generic element-wise copy path
+(TensorIterator) instead of a tiled transpose kernel, which puts it between
+our naive and tiled kernels.
+
+**Thermal variability at 8192².** In this sweep, memcpy at 8192² measured
+199 GB/s, against 227 GB/s in earlier runs. The memory clock was observed at
+7001 MHz instead of 8001 MHz, so the laptop GPU had lowered its memory clock
+under sustained load. All kernels drop together, so the relative ranking holds.
+The 4096² results are the reference numbers.
+
+## 5. Can it be optimised further?
+
+No meaningful further gain is available at large sizes:
+
+1. **The coarsened kernel already matches `cudaMemcpy` and cuBLAS.** A
+   transpose cannot move less data than a copy of the same size, so a copy is
+   the right ceiling, and the kernel has reached it. The remaining ~8% to the
+   256 GB/s peak is DRAM protocol overhead, which also limits memcpy.
+2. **Remaining ideas would only help at the margins:**
+   - Vectorised `float4` accesses mean fewer, wider memory instructions. That
+     helps when the kernel is limited by issuing instructions, which this one
+     no longer is.
+   - An XOR-swizzled tile saves the 3% of shared memory used by padding. That
+     only matters if shared memory limits occupancy, which it does not here
+     (4.2 KiB per block).
+   - Tuning the block shape (32×16, or 8 elements per thread) could add a few
+     percent, mainly at sizes that fit in L2.
+3. **Where gains remain:** non-square or very skinny matrices, non-multiple-
+   of-32 sizes (the bounds checks add a cost), small matrices where launch
+   overhead dominates, and fusing the transpose into a neighbouring kernel so
+   that the extra pass over memory disappears altogether.
+
+## 6. Methodology
 
 - Timing uses CUDA events around each launch. Each benchmark does 10 untimed
   warm-up launches, then reports the median of 100 timed launches
   ([include/common.cuh](include/common.cuh)).
 - Before timing, every kernel's output is checked element by element against
   the input. The output buffer is first filled with NaN (`0xFF` bytes), so
-  elements that are never written are caught.
+  elements that are never written are caught. The coarsened kernel is
+  additionally checked at 1000², a size that is not a multiple of 32.
 - The hardware and software environment is recorded in
   [results/env.txt](results/env.txt): RTX 4060 Laptop GPU (8 GB, 45 W),
   driver 580.159.03, CUDA 12.0 toolkit. Laptop clocks vary with temperature
-  and power state, so results from a single run should be treated with
-  caution.
+  and power state (§4).
 
-## 6. Reproducing
+## 7. Reproducing
 
 ```
-make                    # builds build/00_copy ... build/03_cublas (links cuBLAS)
-build/02_padded 8192    # any binary takes [M [N]], default 4096
-python3 bench/plot.py   # size sweep incl. PyTorch -> results/{results.csv,sweep.png,bandwidth.png}
+make                              # builds build/00_naive ... build/04_coarsened
+build/04_coarsened 8192           # any binary takes [M [N]], default 4096
+python3 bench/plot.py --runs 5    # sweep incl. PyTorch -> results/{results.csv,sweep.png,bandwidth.png}
+python3 bench/plot.py --replot    # redraw figures from results/results.csv
+sudo bench/ncu_bank_conflicts.sh  # Nsight Compute bank-conflict counters
 ```
 
-## 7. Future work
+## 8. Future work
 
-- Have each thread move several elements (32×8 blocks), to increase the number
-  of memory operations in flight.
-- Use an XOR-swizzled shared-memory layout as a padding-free alternative.
-- Use vectorised (`float4`) global loads and stores.
 - Compare against CUTLASS/CuTe.
-- Sweep across non-square and non-multiple-of-32 matrix sizes.
+- Sweep non-square and non-multiple-of-32 shapes.
+- Try a vectorised `float4` variant and an XOR-swizzled tile, for
+  completeness (§5).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
 
 ## References
 
