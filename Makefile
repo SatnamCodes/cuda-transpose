@@ -1,5 +1,6 @@
 NVCC  := nvcc
-ARCH  := sm_89            # RTX 4060 Laptop (Ada)
+# RTX 4060 Laptop (Ada)
+ARCH  := sm_89
 FLAGS := -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Iinclude
 SRCS  := $(wildcard src/*.cu)
 BINS  := $(patsubst src/%.cu,build/%,$(SRCS))
@@ -7,6 +8,6 @@ BINS  := $(patsubst src/%.cu,build/%,$(SRCS))
 all: $(BINS)
 build/%: src/%.cu
 	@mkdir -p build
-	$(NVCC) $(FLAGS) $< -o $@
+	$(NVCC) $(FLAGS) $< -o $@ -lcublas
 clean:
 	rm -rf build
